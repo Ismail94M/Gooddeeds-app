@@ -1,0 +1,212 @@
+# ============================================
+# GoodDeeds — CI/CD Pipeline
+# Build → Test → Push to ECR → Deploy to ECS
+# ============================================
+name: CI/CD Deploy to AWS ECS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  AWS_REGION: us-east-1
+  PROJECT_NAME: gooddeeds
+  ENVIRONMENT: production
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  # ==========================================
+  # JOB 1: Test
+  # ==========================================
+  test:
+    name: Lint & Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Run backend tests
+        working-directory: backend
+        run: npm test
+
+      - name: TypeScript check (frontend)
+        working-directory: frontend
+        run: npx tsc --noEmit
+
+      - name: Build frontend
+        working-directory: frontend
+        env:
+          VITE_API_URL: /api
+        run: npm run build
+
+  # ==========================================
+  # JOB 2: Build & Push Docker Images
+  # ==========================================
+  build-and-push:
+    name: Build & Push to ECR
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    outputs:
+      backend-image: ${{ steps.build-backend.outputs.image }}
+      frontend-image: ${{ steps.build-frontend.outputs.image }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set image tag
+        id: tag
+        run: echo "tag=$(echo ${{ github.sha }} | cut -c1-8)-$(date +%Y%m%d%H%M%S)" >> $GITHUB_OUTPUT
+
+      - name: Build & push backend image
+        id: build-backend
+        env:
+          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          IMAGE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          IMAGE="${ECR_REGISTRY}/${PROJECT_NAME}-backend:${IMAGE_TAG}"
+          docker build \
+            -f backend/Dockerfile \
+            -t ${IMAGE} \
+            -t ${ECR_REGISTRY}/${PROJECT_NAME}-backend:latest \
+            backend/
+          docker push ${IMAGE}
+          docker push ${ECR_REGISTRY}/${PROJECT_NAME}-backend:latest
+          echo "image=${IMAGE}" >> $GITHUB_OUTPUT
+
+      - name: Build & push frontend image
+        id: build-frontend
+        env:
+          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          IMAGE_TAG: ${{ steps.tag.outputs.tag }}
+          ALB_DNS: ${{ secrets.ALB_DNS_NAME }}
+        run: |
+          IMAGE="${ECR_REGISTRY}/${PROJECT_NAME}-frontend:${IMAGE_TAG}"
+          API_URL="${ALB_DNS:+http://${ALB_DNS}/api}"
+          API_URL="${API_URL:-/api}"
+          docker build \
+            -f frontend/Dockerfile \
+            --build-arg VITE_API_URL="${API_URL}" \
+            -t ${IMAGE} \
+            -t ${ECR_REGISTRY}/${PROJECT_NAME}-frontend:latest \
+            frontend/
+          docker push ${IMAGE}
+          docker push ${ECR_REGISTRY}/${PROJECT_NAME}-frontend:latest
+          echo "image=${IMAGE}" >> $GITHUB_OUTPUT
+
+  # ==========================================
+  # JOB 3: Deploy to ECS
+  # ==========================================
+  deploy:
+    name: Deploy to ECS Fargate
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment: production
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # --- Backend Deployment ---
+      - name: Download current backend task definition
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition ${PROJECT_NAME}-backend-${ENVIRONMENT} \
+            --query taskDefinition \
+            > backend-task-def.json
+
+      - name: Update backend task definition image
+        id: backend-task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: backend-task-def.json
+          container-name: backend
+          image: ${{ needs.build-and-push.outputs.backend-image }}
+
+      - name: Deploy backend to ECS
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.backend-task-def.outputs.task-definition }}
+          service: ${{ env.PROJECT_NAME }}-backend-${{ env.ENVIRONMENT }}
+          cluster: ${{ env.PROJECT_NAME }}-cluster-${{ env.ENVIRONMENT }}
+          wait-for-service-stability: true
+          wait-for-minutes: 10
+
+      # --- Frontend Deployment ---
+      - name: Download current frontend task definition
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition ${PROJECT_NAME}-frontend-${ENVIRONMENT} \
+            --query taskDefinition \
+            > frontend-task-def.json
+
+      - name: Update frontend task definition image
+        id: frontend-task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: frontend-task-def.json
+          container-name: frontend
+          image: ${{ needs.build-and-push.outputs.frontend-image }}
+
+      - name: Deploy frontend to ECS
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.frontend-task-def.outputs.task-definition }}
+          service: ${{ env.PROJECT_NAME }}-frontend-${{ env.ENVIRONMENT }}
+          cluster: ${{ env.PROJECT_NAME }}-cluster-${{ env.ENVIRONMENT }}
+          wait-for-service-stability: true
+          wait-for-minutes: 10
+
+      - name: Deployment summary
+        run: |
+          echo "## 🚀 Deployment Complete" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Resource | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| **Cluster** | ${PROJECT_NAME}-cluster-${ENVIRONMENT} |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Backend Image** | ${{ needs.build-and-push.outputs.backend-image }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Frontend Image** | ${{ needs.build-and-push.outputs.frontend-image }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Region** | ${AWS_REGION} |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Environment** | ${ENVIRONMENT} |" >> $GITHUB_STEP_SUMMARY
